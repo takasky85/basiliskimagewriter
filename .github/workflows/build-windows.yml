@@ -53,6 +53,7 @@ jobs:
           "$SDL/bin/sdl2-config" --cflags --static-libs
 
       - name: Apply patch
+        shell: bash
         run: git -C macemu apply --verbose ../patches/imagewriter-file-port.patch
 
       - name: Test the printer query detector
