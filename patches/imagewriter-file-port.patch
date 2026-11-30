@@ -113,7 +113,7 @@ index 4404c12..6dcb9a5 100755
  	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
  	{"sdl_vsync", TYPE_BOOLEAN, false,     "Make SDL_Renderer vertical sync frames to host (eg. with software renderer)"},
 diff --git a/BasiliskII/src/Windows/serial_windows.cpp b/BasiliskII/src/Windows/serial_windows.cpp
-index 0ad0bbc..f6a1f6e 100755
+index 0ad0bbc..21fc0ef 100755
 --- a/BasiliskII/src/Windows/serial_windows.cpp
 +++ b/BasiliskII/src/Windows/serial_windows.cpp
 @@ -24,6 +24,9 @@
@@ -134,19 +134,21 @@ index 0ad0bbc..f6a1f6e 100755
  
  // This must be always on.
  #define DEBUG 1
-@@ -137,6 +141,11 @@ public:
+@@ -137,6 +141,13 @@ public:
  
  		is_serial = !is_parallel && !is_file;
  
 +		InitializeCriticalSection(&reply_lock);
 +		reply_length = 0;
 +		job_bytes = job_queries = 0;
++		write_count = status_seen = 0;
++		last_input_count = 0;
 +		*job_file_name = 0;
 +
  		fd = INVALID_HANDLE_VALUE;
  		input_thread_active = output_thread_active = NULL;
    }
-@@ -156,6 +165,7 @@ public:
+@@ -156,6 +167,7 @@ public:
  			CloseHandle(output_signal);
  			output_thread_active = NULL;
  		}
@@ -154,7 +156,7 @@ index 0ad0bbc..f6a1f6e 100755
    }
  
    virtual int16 open(uint16 config);
-@@ -173,11 +183,18 @@ private:
+@@ -173,11 +185,18 @@ private:
  	static int acknowledge_error(HANDLE h, bool is_read);
  	bool set_timeouts(int bauds, int parity_bits, int stop_bits);
  
@@ -175,7 +177,7 @@ index 0ad0bbc..f6a1f6e 100755
  
  	HANDLE input_thread_active;		// Handle: Input thread installed (was a bool)
  	unsigned int input_thread_id;
-@@ -196,6 +213,13 @@ private:
+@@ -196,6 +215,16 @@ private:
  
  	bool is_file;									// true if FILE
  	TCHAR output_file_name[256];
@@ -186,10 +188,13 @@ index 0ad0bbc..f6a1f6e 100755
 +	uint8 reply[64];				// Bytes waiting to be read by the Mac
 +	uint32 reply_length;
 +	uint32 job_bytes, job_queries;
++	uint32 write_count;				// For limiting the log
++	uint32 status_seen;				// Status codes already logged (bit mask)
++	uint32 last_input_count;
  };
  
  /*
-@@ -259,12 +283,13 @@ int16 XSERDPort::open(uint16 config)
+@@ -259,12 +288,15 @@ int16 XSERDPort::open(uint16 config)
  
  	// Open port
  	if(is_file) {
@@ -202,6 +207,8 @@ index 0ad0bbc..f6a1f6e 100755
 +		parser.reset();
 +		reply_length = 0;
 +		job_bytes = job_queries = 0;
++		write_count = status_seen = 0;
++		last_input_count = 0;
 +		if(create_job_file())
 +			file_log("open: saving to a new job file");
 +		else
@@ -209,7 +216,26 @@ index 0ad0bbc..f6a1f6e 100755
  	} else {
  		fd = CreateFile( device_name, GENERIC_READ|GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0 );
  	}
-@@ -425,6 +450,12 @@ int16 XSERDPort::control(uint32 pb, uint32 dce, uint16 code)
+@@ -378,6 +410,18 @@ static DWORD get_comm_output_buf_size( HANDLE h )
+ int16 XSERDPort::control(uint32 pb, uint32 dce, uint16 code)
+ {
+ 	D(bug("XSERDPort::control code=%d\r\n",(int)code));
++	if(is_file) {
++		int16 ref = (int16)ReadMacInt16(pb + ioRefNum);
++		file_log("control %u (driver %d) params %02x %02x %02x %02x %02x %02x %02x %02x",
++			(unsigned)code, (int)ref,
++			ReadMacInt8(pb + csParam + 0), ReadMacInt8(pb + csParam + 1),
++			ReadMacInt8(pb + csParam + 2), ReadMacInt8(pb + csParam + 3),
++			ReadMacInt8(pb + csParam + 4), ReadMacInt8(pb + csParam + 5),
++			ReadMacInt8(pb + csParam + 6), ReadMacInt8(pb + csParam + 7));
++		// Input drivers (.AIn -6, .BIn -8) have even numbers, output drivers odd
++		if(code == 1 && (ref & 1))
++			return noErr;
++	}
+ 	switch (code) {
+ 
+ 		case kSERDClockMIDI:
+@@ -425,6 +469,12 @@ int16 XSERDPort::control(uint32 pb, uint32 dce, uint16 code)
  				// | PURGE_TXABORT | PURGE_RXABORT not needed, no overlapped i/o
  				PurgeComm(fd,PURGE_TXCLEAR|PURGE_RXCLEAR);
  				FlushFileBuffers(fd);
@@ -222,7 +248,7 @@ index 0ad0bbc..f6a1f6e 100755
  			}
  			io_killed = false;
  			D(bug("KillIO done\n"));
-@@ -620,7 +651,9 @@ int16 XSERDPort::status(uint32 pb, uint32 dce, uint16 code)
+@@ -620,15 +670,26 @@ int16 XSERDPort::status(uint32 pb, uint32 dce, uint16 code)
  	switch (code) {
  		case kSERDInputCount: {
  			uint32 num = 0;
@@ -233,7 +259,24 @@ index 0ad0bbc..f6a1f6e 100755
  				if(!ClearCommError(fd,&error_state,&comstat)) return statusErr;
  				num = comstat.cbInQue;
  			}
-@@ -672,7 +705,16 @@ int16 XSERDPort::close()
++			if(is_file && (num != last_input_count || !(status_seen & 1))) {
++				status_seen |= 1;
++				last_input_count = num;
++				file_log("status: %lu bytes waiting for the Mac", (unsigned long)num);
++			}
+ 			WriteMacInt32(pb + csParam, num);
+ 			return noErr;
+ 		}
+ 
+ 		case kSERDStatus: {
++			if(is_file && !(status_seen & 2)) {
++				status_seen |= 2;
++				file_log("status: Mac asked for the port lines (reported ready)");
++			}
+ 			uint32 p = pb + csParam;
+ 			WriteMacInt8(p + staCumErrs, cum_errors);
+ 			cum_errors = 0;
+@@ -672,7 +733,16 @@ int16 XSERDPort::close()
  {
  	D(bug("XSERDPort::close\r\n"));
  
@@ -250,7 +293,7 @@ index 0ad0bbc..f6a1f6e 100755
  	if (input_thread_active) {
  		quitting = true;
  		ReleaseSemaphore(input_signal,1,NULL);
-@@ -691,6 +733,13 @@ int16 XSERDPort::close()
+@@ -691,6 +761,13 @@ int16 XSERDPort::close()
  	if(fd != INVALID_HANDLE_VALUE) {
  		CloseHandle(fd);
  		fd = 0;
@@ -264,7 +307,7 @@ index 0ad0bbc..f6a1f6e 100755
  	}
    return noErr;
  }
-@@ -1069,8 +1118,9 @@ unsigned int XSERDPort::input_func(void *arg)
+@@ -1069,8 +1146,9 @@ unsigned int XSERDPort::input_func(void *arg)
  
  		int32 actual;
  		if(s->is_file) {
@@ -276,7 +319,16 @@ index 0ad0bbc..f6a1f6e 100755
  		} else if(!ReadFile(s->fd, buf, length, (LPDWORD)&actual, 0)) {
  			actual = -1;
  			if(s->is_serial)
-@@ -1161,6 +1211,10 @@ unsigned int XSERDPort::output_func(void *arg)
+@@ -1087,7 +1165,7 @@ unsigned int XSERDPort::input_func(void *arg)
+ 		if (s->io_killed) {
+ 
+ 			WriteMacInt16(s->input_pb + ioResult, abortErr);
+-			WriteMacInt32(s->input_pb + ioActCount, 0);
++			WriteMacInt32(s->input_pb + ioActCount, (s->is_file && actual > 0) ? actual : 0);
+ 			s->read_pending = s->read_done = false;
+ 
+ 		} else {
+@@ -1161,6 +1239,10 @@ unsigned int XSERDPort::output_func(void *arg)
  				error_code = writErr;
  		}
  		D(bug(" %ld bytes transmitted\r\n", actual));
@@ -287,7 +339,7 @@ index 0ad0bbc..f6a1f6e 100755
  		if(actual > 0) {
  			dump_dirst_bytes( (BYTE*)buf, actual );
  		}
-@@ -1198,3 +1252,122 @@ unsigned int XSERDPort::output_func(void *arg)
+@@ -1198,3 +1280,141 @@ unsigned int XSERDPort::output_func(void *arg)
  
  	return(0);
  }
@@ -361,6 +413,15 @@ index 0ad0bbc..f6a1f6e 100755
 +{
 +	job_bytes += length;
 +
++	if(write_count < 60) {
++		write_count++;
++		char hex[16 * 3 + 1];
++		*hex = 0;
++		for(int i = 0; i < length && i < 16; i++)
++			sprintf( hex + i * 3, " %02x", data[i] );
++		file_log("Mac wrote %ld bytes:%s%s", (long)length, hex, length > 16 ? " ..." : "");
++	}
++
 +	int queries = parser.feed( data, length );
 +	if(!queries) return;
 +	job_queries += queries;
@@ -388,25 +449,35 @@ index 0ad0bbc..f6a1f6e 100755
 +	return n;
 +}
 +
-+// The Mac wants to read. Wait up to two seconds for the requested amount.
++// The Mac wants to read. Like a real serial port, the read stays pending until
++// all the bytes have arrived, or the Mac cancels it (KillIO).
 +int32 XSERDPort::file_receive(uint8 *data, uint32 length)
 +{
-+	DWORD start = GetTickCount();
-+	while (file_reply_count() < length && !io_killed && !quitting
-+			&& GetTickCount() - start < 2000) {
++	uint32 got = 0;
++	bool waiting = false;
++
++	for (;;) {
++		EnterCriticalSection( &reply_lock );
++		uint32 n = length - got;
++		if(n > reply_length) n = reply_length;
++		if(n) {
++			memcpy( data + got, reply, n );
++			memmove( reply, reply + n, reply_length - n );
++			reply_length -= n;
++			got += n;
++		}
++		LeaveCriticalSection( &reply_lock );
++
++		if(got >= length || io_killed || quitting) break;
++
++		if(!waiting) {
++			waiting = true;
++			file_log("Mac read: waiting for %lu bytes", (unsigned long)length);
++		}
 +		Sleep(10);
 +	}
-+	if(io_killed || quitting) return 0;
 +
-+	EnterCriticalSection( &reply_lock );
-+	uint32 n = reply_length < length ? reply_length : length;
-+	if(n) {
-+		memcpy( data, reply, n );
-+		memmove( reply, reply + n, reply_length - n );
-+		reply_length -= n;
-+	}
-+	LeaveCriticalSection( &reply_lock );
-+
-+	file_log("Mac read: asked for %lu bytes, got %lu", (unsigned long)length, (unsigned long)n);
-+	return (int32)n;
++	file_log("Mac read: asked for %lu bytes, got %lu%s", (unsigned long)length, (unsigned long)got,
++		got >= length ? "" : (io_killed ? " (cancelled by the Mac)" : " (port closed)"));
++	return (int32)got;
 +}
