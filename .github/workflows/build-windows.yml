@@ -1,0 +1,82 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Upstream source the patch was written against
+  MACEMU_COMMIT: 0407cbd519b6e153431ba1cca84a41407869ec31
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Keep line endings as they are
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: kanjitalk755/macemu
+          ref: ${{ env.MACEMU_COMMIT }}
+          path: macemu
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          install: >-
+            base-devel
+            autoconf
+            automake
+            mingw-w64-i686-gcc
+            mingw-w64-i686-SDL2
+
+      - name: Apply patch
+        run: git -C macemu apply --verbose ../patches/imagewriter-file-port.patch
+
+      - name: Test the printer query detector
+        run: |
+          g++ -static -Imacemu/BasiliskII/src/Windows tests/test_imagewriter_reply.cpp -o test_reply.exe
+          ./test_reply.exe
+
+      - name: Configure
+        working-directory: macemu/BasiliskII/src/Windows
+        run: ../Unix/autogen.sh --without-gtk
+
+      - name: Build
+        working-directory: macemu/BasiliskII/src/Windows
+        run: |
+          mkdir -p obj
+          make -j4 || make
+
+      - name: Collect files
+        run: |
+          mkdir dist
+          cp macemu/BasiliskII/src/Windows/BasiliskII.exe dist/BasiliskII-ImageWriter.exe
+          # Any toolchain DLLs the program still needs
+          ldd dist/BasiliskII-ImageWriter.exe | awk '$3 ~ /^\/mingw32\// {print $3}' | xargs -r -I{} cp {} dist/
+          cp macemu/BasiliskII/COPYING dist/COPYING.txt
+          cp README.md dist/README.txt
+          echo "Source: https://github.com/kanjitalk755/macemu commit $MACEMU_COMMIT plus ${GITHUB_REPOSITORY} commit ${GITHUB_SHA}" > dist/SOURCE.txt
+          ls -l dist
+
+      - name: Date and time for the zip name (Pacific)
+        shell: bash
+        run: echo "STAMP=$(TZ=PST8PDT date +%y%m%d%H%M)" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BasiliskII-ImageWriter-${{ env.STAMP }}
+          path: dist/
+          if-no-files-found: error

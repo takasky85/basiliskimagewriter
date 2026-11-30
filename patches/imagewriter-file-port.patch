@@ -1,0 +1,412 @@
+diff --git a/BasiliskII/src/Windows/imagewriter_reply.h b/BasiliskII/src/Windows/imagewriter_reply.h
+new file mode 100644
+index 0000000..1cdd138
+--- /dev/null
++++ b/BasiliskII/src/Windows/imagewriter_reply.h
+@@ -0,0 +1,96 @@
++/*
++ *  imagewriter_reply.h - spot the ImageWriter identity query (ESC ?)
++ *
++ *  Used by FILE serial ports. Bitmap data after the graphics commands is
++ *  skipped, so image bytes that look like ESC ? are not mistaken for a query.
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ */
++
++#ifndef IMAGEWRITER_REPLY_H
++#define IMAGEWRITER_REPLY_H
++
++#include <stddef.h>
++
++class ImageWriterParser {
++public:
++	ImageWriterParser() { reset(); }
++
++	void reset()
++	{
++		state = IW_NORMAL;
++		digits_left = 0;
++		number = multiplier = skip = 0;
++		fixed_skip = false;
++	}
++
++	// Feed bytes sent by the computer. Returns how many ESC ? queries they completed.
++	int feed(const unsigned char *data, size_t length)
++	{
++		int queries = 0;
++		for (size_t i = 0; i < length; i++) {
++			const unsigned char c = data[i];
++			switch (state) {
++				case IW_NORMAL:
++					if (c == 0x1b) state = IW_ESCAPE;
++					break;
++
++				case IW_ESCAPE:
++					state = IW_NORMAL;
++					if (c == '?')
++						queries++;
++					else if (c == 'G' || c == 'S')	// ESC G nnnn: nnnn data bytes
++						expect_digits(4, 1, false);
++					else if (c == 'g')				// ESC g nnn: nnn * 8 data bytes
++						expect_digits(3, 8, false);
++					else if (c == 'V')				// ESC V nnnn c: one data byte
++						expect_digits(4, 1, true);
++					else if (c == 'R')				// ESC R nnn c: one character
++						expect_digits(3, 1, true);
++					else if (c == 0x1b)
++						state = IW_ESCAPE;
++					break;
++
++				case IW_DIGITS:
++					if (c >= '0' && c <= '9') {
++						number = number * 10 + (c - '0');
++					} else if (c != ' ') {
++						state = (c == 0x1b) ? IW_ESCAPE : IW_NORMAL;
++						break;
++					}
++					if (--digits_left == 0) {
++						skip = fixed_skip ? 1 : number * multiplier;
++						state = skip ? IW_SKIP : IW_NORMAL;
++					}
++					break;
++
++				case IW_SKIP:
++					if (--skip == 0) state = IW_NORMAL;
++					break;
++			}
++		}
++		return queries;
++	}
++
++private:
++	enum State { IW_NORMAL, IW_ESCAPE, IW_DIGITS, IW_SKIP };
++
++	void expect_digits(int count, unsigned long mult, bool one_byte)
++	{
++		state = IW_DIGITS;
++		digits_left = count;
++		number = 0;
++		multiplier = mult;
++		fixed_skip = one_byte;
++	}
++
++	State state;
++	int digits_left;
++	unsigned long number, multiplier, skip;
++	bool fixed_skip;
++};
++
++#endif
+diff --git a/BasiliskII/src/Windows/prefs_windows.cpp b/BasiliskII/src/Windows/prefs_windows.cpp
+index 4404c12..6dcb9a5 100755
+--- a/BasiliskII/src/Windows/prefs_windows.cpp
++++ b/BasiliskII/src/Windows/prefs_windows.cpp
+@@ -49,6 +49,7 @@ prefs_desc platform_prefs_items[] = {
+ 	{"tcp_port", TYPE_STRING, false,                "TCP ports list"},
+ 	{"portfile0", TYPE_STRING, false,               "output file for serial port 0"},
+ 	{"portfile1", TYPE_STRING, false,               "output file for serial port 1"},
++	{"iwid", TYPE_STRING, false,                    "ImageWriter identity reply for FILE ports"},
+ #ifdef USE_SDL_VIDEO
+ 	{"sdlrender", TYPE_STRING, false,      "SDL_Renderer driver (\"auto\", \"software\" (may be faster), etc.)"},
+ 	{"sdl_vsync", TYPE_BOOLEAN, false,     "Make SDL_Renderer vertical sync frames to host (eg. with software renderer)"},
+diff --git a/BasiliskII/src/Windows/serial_windows.cpp b/BasiliskII/src/Windows/serial_windows.cpp
+index 0ad0bbc..f6a1f6e 100755
+--- a/BasiliskII/src/Windows/serial_windows.cpp
++++ b/BasiliskII/src/Windows/serial_windows.cpp
+@@ -24,6 +24,9 @@
+ #include "sysdeps.h"
+ 
+ #include <ctype.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <tchar.h>
+ #include <process.h>
+ 
+ #include "main.h"
+@@ -35,6 +38,7 @@
+ #include "serial.h"
+ #include "serial_defs.h"
+ #include "cpu_emulation.h"
++#include "imagewriter_reply.h"
+ 
+ // This must be always on.
+ #define DEBUG 1
+@@ -137,6 +141,11 @@ public:
+ 
+ 		is_serial = !is_parallel && !is_file;
+ 
++		InitializeCriticalSection(&reply_lock);
++		reply_length = 0;
++		job_bytes = job_queries = 0;
++		*job_file_name = 0;
++
+ 		fd = INVALID_HANDLE_VALUE;
+ 		input_thread_active = output_thread_active = NULL;
+   }
+@@ -156,6 +165,7 @@ public:
+ 			CloseHandle(output_signal);
+ 			output_thread_active = NULL;
+ 		}
++		DeleteCriticalSection(&reply_lock);
+   }
+ 
+   virtual int16 open(uint16 config);
+@@ -173,11 +183,18 @@ private:
+ 	static int acknowledge_error(HANDLE h, bool is_read);
+ 	bool set_timeouts(int bauds, int parity_bits, int stop_bits);
+ 
++	// FILE ports: pretend to be an ImageWriter
++	bool create_job_file(void);
++	void file_log(const char *format, ...);
++	void file_sent(const uint8 *data, int32 length);
++	int32 file_receive(uint8 *data, uint32 length);
++	uint32 file_reply_count(void);
++
+ 	TCHAR device_name[256];
+ 	HANDLE fd;
+ 
+-	bool io_killed;					// Flag: KillIO called, I/O threads must not call deferred tasks
+-	bool quitting;					// Flag: Quit threads
++	volatile bool io_killed;		// Flag: KillIO called, I/O threads must not call deferred tasks
++	volatile bool quitting;			// Flag: Quit threads
+ 
+ 	HANDLE input_thread_active;		// Handle: Input thread installed (was a bool)
+ 	unsigned int input_thread_id;
+@@ -196,6 +213,13 @@ private:
+ 
+ 	bool is_file;									// true if FILE
+ 	TCHAR output_file_name[256];
++
++	TCHAR job_file_name[320];		// File of the current job
++	ImageWriterParser parser;
++	CRITICAL_SECTION reply_lock;	// Guards reply and reply_length
++	uint8 reply[64];				// Bytes waiting to be read by the Mac
++	uint32 reply_length;
++	uint32 job_bytes, job_queries;
+ };
+ 
+ /*
+@@ -259,12 +283,13 @@ int16 XSERDPort::open(uint16 config)
+ 
+ 	// Open port
+ 	if(is_file) {
+-		DeleteFile( output_file_name );
+-		fd = CreateFile( output_file_name,
+-			GENERIC_READ | GENERIC_WRITE,
+-			FILE_SHARE_READ,
+-			NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL
+-		);
++		parser.reset();
++		reply_length = 0;
++		job_bytes = job_queries = 0;
++		if(create_job_file())
++			file_log("open: saving to a new job file");
++		else
++			file_log("open FAILED: cannot create the job file (Windows error %lu)", GetLastError());
+ 	} else {
+ 		fd = CreateFile( device_name, GENERIC_READ|GENERIC_WRITE, 0, 0, OPEN_EXISTING, 0, 0 );
+ 	}
+@@ -425,6 +450,12 @@ int16 XSERDPort::control(uint32 pb, uint32 dce, uint16 code)
+ 				// | PURGE_TXABORT | PURGE_RXABORT not needed, no overlapped i/o
+ 				PurgeComm(fd,PURGE_TXCLEAR|PURGE_RXCLEAR);
+ 				FlushFileBuffers(fd);
++			} else if(is_file) {
++				// Let a read that is still waiting for a reply give up
++				DWORD endtime = GetTickCount() + 1000;
++				while (read_pending && !read_done && (GetTickCount() < endtime)) {
++					Sleep(5);
++				}
+ 			}
+ 			io_killed = false;
+ 			D(bug("KillIO done\n"));
+@@ -620,7 +651,9 @@ int16 XSERDPort::status(uint32 pb, uint32 dce, uint16 code)
+ 	switch (code) {
+ 		case kSERDInputCount: {
+ 			uint32 num = 0;
+-			if (is_serial) {
++			if (is_file) {
++				num = file_reply_count();
++			} else if (is_serial) {
+ 				if(!ClearCommError(fd,&error_state,&comstat)) return statusErr;
+ 				num = comstat.cbInQue;
+ 			}
+@@ -672,7 +705,16 @@ int16 XSERDPort::close()
+ {
+ 	D(bug("XSERDPort::close\r\n"));
+ 
++	// FILE ports: wait for the threads, so none survives into the next job
++	HANDLE file_threads[2] = { input_thread_active, output_thread_active };
++
+ 	// Kill threads
++	if (is_file && input_thread_active && output_thread_active) {
++		quitting = true;
++		ReleaseSemaphore(input_signal,1,NULL);
++		ReleaseSemaphore(output_signal,1,NULL);
++		WaitForMultipleObjects(2, file_threads, TRUE, 3000);
++	}
+ 	if (input_thread_active) {
+ 		quitting = true;
+ 		ReleaseSemaphore(input_signal,1,NULL);
+@@ -691,6 +733,13 @@ int16 XSERDPort::close()
+ 	if(fd != INVALID_HANDLE_VALUE) {
+ 		CloseHandle(fd);
+ 		fd = 0;
++		if(is_file) {
++			file_log("close: %lu bytes from the Mac, %lu identity queries",
++				(unsigned long)job_bytes, (unsigned long)job_queries);
++			// Nothing but queries: no page to keep
++			if(job_bytes <= job_queries * 2)
++				DeleteFile( job_file_name );
++		}
+ 	}
+   return noErr;
+ }
+@@ -1069,8 +1118,9 @@ unsigned int XSERDPort::input_func(void *arg)
+ 
+ 		int32 actual;
+ 		if(s->is_file) {
+-			actual = -1;
+-			error_code = readErr;
++			actual = s->file_receive((uint8 *)buf, length);
++			if(s->quitting)
++				break;
+ 		} else if(!ReadFile(s->fd, buf, length, (LPDWORD)&actual, 0)) {
+ 			actual = -1;
+ 			if(s->is_serial)
+@@ -1161,6 +1211,10 @@ unsigned int XSERDPort::output_func(void *arg)
+ 				error_code = writErr;
+ 		}
+ 		D(bug(" %ld bytes transmitted\r\n", actual));
++		if(s->is_file && actual > 0) {
++			// Queue any reply before the Mac is told the write finished
++			s->file_sent((const uint8 *)buf, actual);
++		}
+ 		if(actual > 0) {
+ 			dump_dirst_bytes( (BYTE*)buf, actual );
+ 		}
+@@ -1198,3 +1252,122 @@ unsigned int XSERDPort::output_func(void *arg)
+ 
+ 	return(0);
+ }
++
++
++/*
++ *  FILE ports: save each job to its own file and answer the identity query
++ */
++
++// "C:\dir\print.bin" becomes "C:\dir\print-YYMMDD-HHMMSS.bin"
++bool XSERDPort::create_job_file(void)
++{
++	TCHAR base[256], extension[256];
++	_tcscpy( base, output_file_name );
++	*extension = 0;
++
++	TCHAR *dot = _tcsrchr( base, TEXT('.') );
++	TCHAR *slash = _tcsrchr( base, TEXT('\\') );
++	if(dot && (!slash || dot > slash)) {
++		_tcscpy( extension, dot );
++		*dot = 0;
++	}
++
++	SYSTEMTIME t;
++	GetLocalTime( &t );
++
++	for(int n = 1; n < 100; n++) {
++		TCHAR counter[8];
++		*counter = 0;
++		if(n > 1) _sntprintf( counter, 8, TEXT("-%d"), n );
++		_sntprintf( job_file_name, 319, TEXT("%s-%02d%02d%02d-%02d%02d%02d%s%s"),
++			base, t.wYear % 100, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
++			counter, extension );
++		job_file_name[319] = 0;
++		fd = CreateFile( job_file_name,
++			GENERIC_READ | GENERIC_WRITE,
++			FILE_SHARE_READ,
++			NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL
++		);
++		if(fd != INVALID_HANDLE_VALUE) return true;
++		if(GetLastError() != ERROR_FILE_EXISTS) break;
++	}
++	return false;
++}
++
++// Appends one line to "<portfile>.log"
++void XSERDPort::file_log(const char *format, ...)
++{
++	TCHAR log_name[320];
++	_sntprintf( log_name, 319, TEXT("%s.log"), output_file_name );
++	log_name[319] = 0;
++
++	FILE *f = _tfopen( log_name, TEXT("a") );
++	if(!f) return;
++
++	SYSTEMTIME t;
++	GetLocalTime( &t );
++	fprintf( f, "%02d:%02d:%02d.%03d ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds );
++
++	va_list args;
++	va_start( args, format );
++	vfprintf( f, format, args );
++	va_end( args );
++
++	fputc( '\n', f );
++	fclose( f );
++}
++
++// The Mac wrote data. Reply if it asked what printer this is.
++void XSERDPort::file_sent(const uint8 *data, int32 length)
++{
++	job_bytes += length;
++
++	int queries = parser.feed( data, length );
++	if(!queries) return;
++	job_queries += queries;
++
++	// "iwid" preference overrides the answer; default is a colour ImageWriter II
++	const char *id = PrefsFindString("iwid");
++	if(!id) id = "IW10C";
++
++	size_t n = strlen(id);
++	if(n > sizeof(reply)) n = sizeof(reply);
++
++	EnterCriticalSection( &reply_lock );
++	memcpy( reply, id, n );
++	reply_length = (uint32)n;
++	LeaveCriticalSection( &reply_lock );
++
++	file_log("Mac sent ESC ?, replying \"%s\"", id);
++}
++
++uint32 XSERDPort::file_reply_count(void)
++{
++	EnterCriticalSection( &reply_lock );
++	uint32 n = reply_length;
++	LeaveCriticalSection( &reply_lock );
++	return n;
++}
++
++// The Mac wants to read. Wait up to two seconds for the requested amount.
++int32 XSERDPort::file_receive(uint8 *data, uint32 length)
++{
++	DWORD start = GetTickCount();
++	while (file_reply_count() < length && !io_killed && !quitting
++			&& GetTickCount() - start < 2000) {
++		Sleep(10);
++	}
++	if(io_killed || quitting) return 0;
++
++	EnterCriticalSection( &reply_lock );
++	uint32 n = reply_length < length ? reply_length : length;
++	if(n) {
++		memcpy( data, reply, n );
++		memmove( reply, reply + n, reply_length - n );
++		reply_length -= n;
++	}
++	LeaveCriticalSection( &reply_lock );
++
++	file_log("Mac read: asked for %lu bytes, got %lu", (unsigned long)length, (unsigned long)n);
++	return (int32)n;
++}
